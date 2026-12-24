@@ -60,14 +60,18 @@ def resolve(cfg, folder):
     return result
 
 def collect(cfg, folder, rows, since=None):
-    tags=resolve(cfg,folder); versions=sorted(set(get()[0]['players']))
+    tags=resolve(cfg,folder); versions=sorted(set(get()[0]['players'])); listed_utc=now()
+    print(f'Dernière version joueurs annoncée : {versions[-1] if versions else None} (liste reçue {listed_utc})',flush=True)
     today=datetime.now(TZ).date(); begin=since or cfg.get('start_date') or (min((day(v) for v,t in rows if t in tags),default=(today-timedelta(days=1)).isoformat()))
     date.fromisoformat(begin)
     todo=[v for v in versions if day(v)>=begin and any((v,t) not in rows for t in tags)]
     limit=int(cfg.get('max_exports_per_run',96)); failures=[]
     if limit<1: raise ValueError('max_exports_per_run doit être positif')
     print(f'{len(todo)} export(s) manquant(s) depuis {begin}, limite {limit} par exécution. Tags : {tags}',flush=True)
-    for i,v in enumerate(todo[:limit]):
+    # Priorité à la dernière version, puis rattrapage chronologique sans doublons.
+    queue=([todo[-1]]+todo[:-1]) if todo else []
+    imported=0
+    for i,v in enumerate(queue[:limit]):
         if i: time.sleep(1)
         try:
             players,sha,modified=get('players/',v)
@@ -80,12 +84,12 @@ def collect(cfg, folder, rows, since=None):
             for tag in tags:
                 if (v,tag) not in rows:
                     rows[v,tag]={'version':v,'tag':tag,'collected_utc':now(),'last_modified':modified,'sha256':sha,'members':sorted(selected[tag])}
-            save_day(folder,rows,day(v)); print(v, {t:len(selected[t]) for t in tags},flush=True)
+            save_day(folder,rows,day(v)); imported+=1; print(v, {t:len(selected[t]) for t in tags},flush=True)
         except Exception as e:
             failures.append(f'{v}: {e}'); print(f'ERREUR {v}: {e}',file=sys.stderr)
             # Ne pas multiplier les requêtes en cas d'indisponibilité générale.
             if len(failures)>=3: break
-    return tags, {'attempt_utc':now(),'errors':failures,'pending':sum(any((v,t) not in rows for t in tags) for v in todo),'demo':False}
+    return tags, {'attempt_utc':now(),'listed_utc':listed_utc,'latest_available_version':versions[-1] if versions else None,'imported':imported,'errors':failures,'pending':sum(any((v,t) not in rows for t in tags) for v in todo),'demo':False}
 
 def stats(vals):
     if not vals: return {}
@@ -175,6 +179,8 @@ def build(data,out,standalone=False):
         with (out/(NAMES[k]+'.csv')).open('w',encoding='utf-8-sig',newline='') as f:
             w=csv.writer(f,delimiter=';'); w.writerow(cols); w.writerows([[csv_value(r.get(c)) for c in cols] for r in data[k]])
     excel(data,out/'observatoire.xlsx')
+    data['status']['generated_utc']=now()
+    atomic(out/'status.json',json.dumps(data['status'],ensure_ascii=False,indent=2)+'\n')
     data['files']={k:v+'.csv' for k,v in NAMES.items()}
     # Les mesures brutes complètes sont téléchargeables ; la vue interactive utilise les heures retenues.
     payload={k:v for k,v in data.items() if k!='raw'}
@@ -189,7 +195,8 @@ def build(data,out,standalone=False):
         html=template.replace('<!--LIBRARIES-->','<script>'+get_plotlyjs()+'</script>\n<script>'+js+'</script>')
     else:
         atomic(out/'plotly.min.js',get_plotlyjs()); atomic(out/'data.js',js)
-        html=template.replace('<!--LIBRARIES-->','<script src="plotly.min.js"></script><script src="data.js"></script>')
+        version_token=datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
+        html=template.replace('<!--LIBRARIES-->',f'<script src="plotly.min.js"></script><script src="data.js?v={version_token}"></script>')
     atomic(out/'index.html',html); atomic(out/'.nojekyll','')
 
 def demo():
