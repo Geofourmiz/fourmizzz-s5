@@ -1,5 +1,5 @@
 {
-  "alliances": [{"name": "Peuples du Silence", "tag": null}],
-  "start_date": "APS",
+  "alliances": [{"name": "Allianc des Peuples du Silence", "tag": "APS"}],
+  "start_date": null,
   "max_exports_per_run": 96
 }
