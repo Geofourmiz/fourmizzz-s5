@@ -2,6 +2,7 @@
 """Collecte publique Fourmizzz S5 et construction d'un site statique reproductible."""
 import argparse, csv, hashlib, json, math, re, sqlite3, statistics, sys, time, unicodedata
 from collections import defaultdict
+from fractions import Fraction
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -12,6 +13,11 @@ ROOT = Path(__file__).resolve().parent
 BASE = 'https://s5.fourmizzz.fr/api/exports/'
 TZ = ZoneInfo('Europe/Brussels')
 UTC = timezone.utc
+# Règle APS : ressources par cm² de TDC moyen et par journée.
+RESOURCE_FACTOR = 48_000_000
+RESOURCE_PARTICIPANTS = 40
+RESOURCE_EXEMPT = 5
+RESOURCE_TAG = 'APS'
 
 def now(): return datetime.now(UTC).isoformat(timespec='seconds')
 def local(v): return datetime.strptime(v, '%Y%m%d%H%M').replace(tzinfo=UTC).astimezone(TZ)
@@ -96,6 +102,60 @@ def stats(vals):
     m=statistics.mean(vals); sd=statistics.pstdev(vals)
     return {'n':len(vals),'mean':m,'min':min(vals),'max':max(vals),'first':vals[0],'last':vals[-1],'delta':vals[-1]-vals[0],'sd':sd,'cv':100*sd/m if m else None}
 
+def resource_tables(daily, hourly, alliance, status):
+    """Deux scénarios, sans changer les mesures ni les moyennes existantes.
+    Les montants entiers sont arrondis au plus proche (égalité : entier pair).
+    Les sommes de production utilisent les montants individuels arrondis.
+    """
+    totals=defaultdict(int)
+    groups=defaultdict(list)
+    details=[]; summaries=[]
+    tags={RESOURCE_TAG, 'DEMO'} if status.get('demo') else {RESOURCE_TAG}
+    for r in hourly:
+        if r['tag'] in tags:
+            totals[r['tag'],r['date'],r['id']]+=r['tdc']
+    for r in daily:
+        if r['tag'] in tags:
+            groups[r['tag'],r['date']].append(r)
+    collective={(r['tag'],r['date']):r for r in alliance}
+    today=datetime.now(TZ).date().isoformat()
+    for (tag,d),rr in sorted(groups.items()):
+        # TDC exact (fraction), puis ID croissant en cas d'égalité.
+        exact=lambda r: Fraction(totals[tag,d,r['id']],r['n'])
+        rr=sorted(rr,key=lambda r:(-exact(r),r['id']))
+        n=len(rr); count=max(0,n-RESOURCE_EXEMPT)
+        valid=count==RESOURCE_PARTICIPANTS
+        a=collective[tag,d]
+        production={r['id']:round(exact(r)*RESOURCE_FACTOR) for r in rr}
+        allprod=sum(production.values())
+        pool=sum(production[r['id']] for r in rr[:count])
+        complete=d<today and a['n']==a['expected'] and all(r['n']==a['expected'] for r in rr)
+        state=('Effectif incompatible – transferts non calculés' if not valid else
+               'Estimations sur journée complète' if complete else
+               'Provisoire – journée ou présence incomplète')
+        for mode,base in [('total',allprod),('equilibre',pool)]:
+            ref=round(Fraction(base,RESOURCE_PARTICIPANTS))
+            give=receive=0
+            for i,r in enumerate(rr):
+                included=i<count; prod=production[r['id']]
+                delta=prod-ref if included and valid else None
+                g=max(delta,0) if delta is not None else (0 if not included else None)
+                rec=max(-delta,0) if delta is not None else (0 if not included else None)
+                if delta is not None: give+=g; receive+=rec
+                action=('Exempté' if not included else 'Non calculé' if delta is None else
+                        'À donner' if delta>0 else 'À recevoir' if delta<0 else 'Aucun transfert')
+                details.append(dict(tag=tag,date=d,mode=mode,rank=i+1,id=r['id'],pseudo=r['pseudo'],
+                    mean=r['mean'],n=r['n'],expected=r['expected'],coverage=r['coverage'],
+                    participant=included,state=state,action=action,res_production=prod,
+                    res_reference=ref if included else None,res_delta=delta,res_give=g,res_receive=rec))
+            summaries.append(dict(tag=tag,date=d,mode=mode,members=n,participants=count,
+                excluded=n-count,divisor=RESOURCE_PARTICIPANTS,factor=RESOURCE_FACTOR,n=a['n'],
+                expected=a['expected'],coverage=a['coverage'],complete=complete,valid=valid,state=state,
+                res_total=allprod,res_participants=pool,res_excluded=allprod-pool,res_pool=base,
+                res_reference=ref,res_give=give if valid else None,res_receive=receive if valid else None,
+                res_deficit=receive-give if valid else None))
+    return details,summaries
+
 def aggregate(rows, tags, status):
     snapshots=sorted((r for r in rows.values() if r['tag'] in tags),key=lambda r:(r['version'],r['tag']))
     latest={(r['tag'],r['version'][:10]):r['version'] for r in snapshots}
@@ -126,7 +186,10 @@ def aggregate(rows, tags, status):
         k=(r['tag'],r['id']); old=prev.get(k)
         r['hour_delta']=r['tdc']-old['tdc'] if old and datetime.strptime(r['version'][:10],'%Y%m%d%H')-datetime.strptime(old['version'][:10],'%Y%m%d%H')==timedelta(hours=1) else None
         prev[k]=r
-    return dict(tags=tags,status=status,daily=daily,alliance=alliance,hourly=hourly,hours=hours,raw=raw,audit=audit)
+    resources,resource_summary=resource_tables(daily,hourly,alliance,status)
+    return dict(tags=tags,status=status,daily=daily,alliance=alliance,hourly=hourly,hours=hours,raw=raw,audit=audit,
+                resources=resources,resource_summary=resource_summary,
+                resource_rules=dict(factor=RESOURCE_FACTOR,participants=RESOURCE_PARTICIPANTS,excluded=RESOURCE_EXEMPT,tag=RESOURCE_TAG))
 
 FIELDS={
  'raw':'tag date version local utc id pseudo tdc selected',
@@ -134,8 +197,10 @@ FIELDS={
  'hours':'tag date version local utc n_members total',
  'daily':'tag date id pseudo n expected alliance_hours coverage mean min max first last delta sd cv ma7 ma14 ma30',
  'alliance':'tag date n expected coverage members_mean mean min max first last delta sd cv',
- 'audit':'tag date version local utc selected n_members total collected_utc last_modified sha256 source'}
-NAMES={'raw':'mesures_brutes','hourly':'mesures_horaires','hours':'alliance_horaire','daily':'moyennes_journalieres','alliance':'alliance_journaliere','audit':'journal_exports'}
+ 'audit':'tag date version local utc selected n_members total collected_utc last_modified sha256 source',
+ 'resources':'tag date mode rank id pseudo mean n expected coverage participant state action res_production res_reference res_delta res_give res_receive',
+ 'resource_summary':'tag date mode members participants excluded divisor factor n expected coverage complete valid state res_total res_participants res_excluded res_pool res_reference res_give res_receive res_deficit'}
+NAMES={'raw':'mesures_brutes','hourly':'mesures_horaires','hours':'alliance_horaire','daily':'moyennes_journalieres','alliance':'alliance_journaliere','audit':'journal_exports','resources':'redistribution_journaliere','resource_summary':'bilan_ressources_journalier'}
 
 def safe_text(v):
     # Protection des tableurs contre l'interprétation d'un pseudo comme formule.
@@ -154,12 +219,16 @@ def excel(data,out):
             ws=wb.add_worksheet(NAMES[k][:31]); cols=fields.split(); ws.freeze_panes(1,0); ws.set_row(0,30)
             ws.write_row(0,0,cols,head); ws.set_column(0,len(cols)-1,17)
             for j,c in enumerate(cols):
-                if c in ('local','utc','collected_utc','last_modified','pseudo','source','sha256'): ws.set_column(j,j,30 if c not in ('sha256','source') else 65)
+                if c.startswith('res_'): ws.set_column(j,j,25)
+                if c in ('local','utc','collected_utc','last_modified','pseudo','source','sha256','state'): ws.set_column(j,j,30 if c not in ('sha256','source') else 65)
             for i,r in enumerate(data[k],1):
                 if i>=1048576: break
                 for j,c in enumerate(cols):
                     v=r.get(c)
-                    if v is not None: ws.write(i,j,v,num if isinstance(v,float) else integer if type(v) is int and c not in ('id',) else None)
+                    if c.startswith('res_') and type(v) is int and abs(v)>=10**15:
+                        # Excel ne conserve que 15 chiffres significatifs pour les nombres.
+                        ws.write_string(i,j,str(v))
+                    elif v is not None: ws.write(i,j,v,num if isinstance(v,float) else integer if type(v) is int and c not in ('id',) else None)
             ws.autofilter(0,0,min(len(data[k]),1048575),len(cols)-1)
         ws=wb.add_worksheet('Graphiques'); ws.write('A1','TDC total moyen par alliance (cm²)',head)
         chart=wb.add_chart({'type':'line'}); dates=sorted({r['date'] for r in data['alliance']}); ws.write_column(2,0,dates)
@@ -184,6 +253,9 @@ def build(data,out,standalone=False):
     data['files']={k:v+'.csv' for k,v in NAMES.items()}
     # Les mesures brutes complètes sont téléchargeables ; la vue interactive utilise les heures retenues.
     payload={k:v for k,v in data.items() if k!='raw'}
+    # Chaînes décimales dans le navigateur, pour éviter la limite IEEE-754 des entiers JS.
+    for k in ('resources','resource_summary'):
+        payload[k]=[{c:str(v) if c.startswith('res_') and v is not None else v for c,v in r.items()} for r in data[k]]
     js='window.OBS='+json.dumps(payload,ensure_ascii=False,separators=(',',':'),allow_nan=False).replace('<','\\u003c')+';'
     template=(ROOT/'dashboard.html').read_text(encoding='utf-8')
     if standalone:
@@ -208,8 +280,8 @@ def demo():
         for tag in tags:
             if rng.random()<0.025: continue
             members=[]
-            for i,p in enumerate(['Aurore','Silex','Nymphe','Orion','Quartz','Myrmica'] if tag=='DEMO' else ['Comparatif A','Comparatif B','Comparatif C']):
-                if tag=='DEMO' and i==5 and d<12: continue
+            for i,p in enumerate([f'Joueur {j:02d}' for j in range(1,46)] if tag=='DEMO' else ['Comparatif A','Comparatif B','Comparatif C']):
+                if tag=='DEMO' and i==44 and d<2: continue
                 val=max(0,round((i+2)*230000+d*(i+1)*3200+100000*math.sin(t.hour/24*6.28+i)+rng.randint(-30000,30000)))
                 members.append([i+1+(100 if tag=='EXEMPLE' else 0),p,val])
             rows[v,tag]={'version':v,'tag':tag,'collected_utc':t.isoformat(),'last_modified':None,'sha256':None,'members':members}
