@@ -1,5 +1,10 @@
 {
-  "alliances": [{"name": "Allianc des Peuples du Silence", "tag": "APS"}],
+  "alliances": [
+    {"name": "Allianc des Peuples du Silence", "tag": "APS"},
+    {"name": "LE ROYAUME MYRMÉCÉEN", "tag": "LRM"},
+    {"name": "La Province Myrmécéenne", "tag": "LPM"},
+    {"name": "La ruche à Bière", "tag": "RAB"}
+  ],
   "start_date": null,
   "max_exports_per_run": 96
 }
