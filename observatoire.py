@@ -14,7 +14,7 @@ BASE = 'https://s5.fourmizzz.fr/api/exports/'
 TZ = ZoneInfo('Europe/Brussels')
 UTC = timezone.utc
 # Règle APS : ressources par cm² de TDC moyen et par journée.
-RESOURCE_FACTOR = 48_000_000
+RESOURCE_FACTOR = 48
 RESOURCE_PARTICIPANTS = 40
 RESOURCE_EXEMPT = 5
 RESOURCE_TAG = 'APS'
