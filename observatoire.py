@@ -18,6 +18,10 @@ RESOURCE_FACTOR = 48
 RESOURCE_PARTICIPANTS = 40
 RESOURCE_EXEMPT = 5
 RESOURCE_TAG = 'APS'
+RESOURCE_CHANGE = date(2026, 12, 30)
+CONVOY_ANCHOR = date(2026, 12, 30)
+RESOURCE_PROMOTED = {'lauriane'}
+RESOURCE_REMOVED = {'mirandagurl'}
 
 def now(): return datetime.now(UTC).isoformat(timespec='seconds')
 def local(v): return datetime.strptime(v, '%Y%m%d%H%M').replace(tzinfo=UTC).astimezone(TZ)
@@ -102,59 +106,111 @@ def stats(vals):
     m=statistics.mean(vals); sd=statistics.pstdev(vals)
     return {'n':len(vals),'mean':m,'min':min(vals),'max':max(vals),'first':vals[0],'last':vals[-1],'delta':vals[-1]-vals[0],'sd':sd,'cv':100*sd/m if m else None}
 
-def resource_tables(daily, hourly, alliance, status):
-    """Deux scénarios, sans changer les mesures ni les moyennes existantes.
-    Les montants entiers sont arrondis au plus proche (égalité : entier pair).
-    Les sommes de production utilisent les montants individuels arrondis.
-    """
-    totals=defaultdict(int)
-    groups=defaultdict(list)
-    details=[]; summaries=[]
+def resource_members(tag, d, ranked, roster):
+    """Daily membership at last export; historical rules until effective date."""
+    new = tag == RESOURCE_TAG and date.fromisoformat(d) >= RESOURCE_CHANGE
+    candidates = [r for r in ranked if r['id'] in roster and
+                  not (new and r['pseudo'].casefold().strip() in RESOURCE_REMOVED)]
+    limit = min(RESOURCE_PARTICIPANTS, len(candidates)) if new else min(RESOURCE_PARTICIPANTS, max(0,len(candidates)-RESOURCE_EXEMPT))
+    if new:
+        candidates.sort(key=lambda r:r['pseudo'].casefold().strip() not in RESOURCE_PROMOTED)
+    return {r['id'] for r in candidates[:limit]}
+
+def resource_tables(daily, hourly, hours, alliance, status):
+    totals=defaultdict(int); groups=defaultdict(list); details=[]; summaries=[]
     tags={RESOURCE_TAG, 'DEMO'} if status.get('demo') else {RESOURCE_TAG}
+    latest={(r['tag'],r['date']):r['version'] for r in hours if r['tag'] in tags}
+    roster=defaultdict(set)
     for r in hourly:
         if r['tag'] in tags:
-            totals[r['tag'],r['date'],r['id']]+=r['tdc']
+            k=r['tag'],r['date']; totals[k[0],k[1],r['id']]+=r['tdc']
+            if r['version']==latest[k]: roster[k].add(r['id'])
     for r in daily:
-        if r['tag'] in tags:
-            groups[r['tag'],r['date']].append(r)
+        if r['tag'] in tags: groups[r['tag'],r['date']].append(r)
     collective={(r['tag'],r['date']):r for r in alliance}
     today=datetime.now(TZ).date().isoformat()
     for (tag,d),rr in sorted(groups.items()):
-        # TDC exact (fraction), puis ID croissant en cas d'égalité.
         exact=lambda r: Fraction(totals[tag,d,r['id']],r['n'])
         rr=sorted(rr,key=lambda r:(-exact(r),r['id']))
-        n=len(rr); count=max(0,n-RESOURCE_EXEMPT)
-        valid=count==RESOURCE_PARTICIPANTS
+        present=roster[tag,d]
+        active=resource_members(tag,d,rr,present)
+        n=len(rr); count=len(active); valid=count>0
         a=collective[tag,d]
         production={r['id']:round(exact(r)*RESOURCE_FACTOR) for r in rr}
-        allprod=sum(production.values())
-        pool=sum(production[r['id']] for r in rr[:count])
+        allprod=sum(production.values()); pool=sum(production[i] for i in active)
         complete=d<today and a['n']==a['expected'] and all(r['n']==a['expected'] for r in rr)
-        state=('Effectif incompatible – transferts non calculés' if not valid else
-               'Estimations sur journée complète' if complete else
-               'Provisoire – journée ou présence incomplète')
+        state=('Aucun participant disponible' if not valid else 'Estimations sur journée complète' if complete else 'Provisoire – journée ou présence incomplète')
+        if count!=RESOURCE_PARTICIPANTS: state+=f' · {count}/{RESOURCE_PARTICIPANTS} participants'
         for mode,base in [('total',allprod),('equilibre',pool)]:
-            ref=round(Fraction(base,RESOURCE_PARTICIPANTS))
+            ref=round(Fraction(base,count)) if valid else None
             give=receive=0
             for i,r in enumerate(rr):
-                included=i<count; prod=production[r['id']]
+                included=r['id'] in active; prod=production[r['id']]
                 delta=prod-ref if included and valid else None
-                g=max(delta,0) if delta is not None else (0 if not included else None)
-                rec=max(-delta,0) if delta is not None else (0 if not included else None)
-                if delta is not None: give+=g; receive+=rec
-                action=('Exempté' if not included else 'Non calculé' if delta is None else
-                        'À donner' if delta>0 else 'À recevoir' if delta<0 else 'Aucun transfert')
-                details.append(dict(tag=tag,date=d,mode=mode,rank=i+1,id=r['id'],pseudo=r['pseudo'],
-                    mean=r['mean'],n=r['n'],expected=r['expected'],coverage=r['coverage'],
-                    participant=included,state=state,action=action,res_production=prod,
-                    res_reference=ref if included else None,res_delta=delta,res_give=g,res_receive=rec))
-            summaries.append(dict(tag=tag,date=d,mode=mode,members=n,participants=count,
-                excluded=n-count,divisor=RESOURCE_PARTICIPANTS,factor=RESOURCE_FACTOR,n=a['n'],
-                expected=a['expected'],coverage=a['coverage'],complete=complete,valid=valid,state=state,
-                res_total=allprod,res_participants=pool,res_excluded=allprod-pool,res_pool=base,
-                res_reference=ref,res_give=give if valid else None,res_receive=receive if valid else None,
-                res_deficit=receive-give if valid else None))
+                g=max(delta,0) if delta is not None else 0
+                rec=max(-delta,0) if delta is not None else 0
+                give+=g; receive+=rec
+                action=('Sorti / exclu de la chaîne' if r['id'] not in present or (tag==RESOURCE_TAG and date.fromisoformat(d)>=RESOURCE_CHANGE and r['pseudo'].casefold().strip() in RESOURCE_REMOVED) else 'Exempté') if not included else 'À donner' if delta>0 else 'À recevoir' if delta<0 else 'Aucun transfert'
+                details.append(dict(tag=tag,date=d,mode=mode,rank=i+1,id=r['id'],pseudo=r['pseudo'],mean=r['mean'],n=r['n'],expected=r['expected'],coverage=r['coverage'],participant=included,state=state,action=action,res_production=prod,res_reference=ref if included else None,res_delta=delta,res_give=g,res_receive=rec))
+            summaries.append(dict(tag=tag,date=d,mode=mode,members=n,present=len(present),participants=count,excluded=len(present-active),departed=len(set(production)-present),divisor=count,factor=RESOURCE_FACTOR,n=a['n'],expected=a['expected'],coverage=a['coverage'],complete=complete,valid=valid,state=state,res_total=allprod,res_participants=pool,res_excluded=allprod-pool,res_pool=base,res_reference=ref,res_give=give if valid else None,res_receive=receive if valid else None,res_deficit=receive-give if valid else None))
     return details,summaries
+
+def convoy_tables(daily,hourly,hours,alliance,status):
+    """Fixed 3-day cycles, prior 3 calendar days, current roster within cycle.
+    Missing days are never zeros. No transfers if any current member has no baseline.
+    """
+    tag='DEMO' if status.get('demo') else RESOURCE_TAG
+    days=sorted({r['date'] for r in hours if r['tag']==tag})
+    if not days: return [],[]
+    today=date.fromisoformat(days[-1]) if status.get('demo') else datetime.now(TZ).date()
+    anchor=today-timedelta(days=6) if status.get('demo') else CONVOY_ANCHOR
+    lookup={(r['date'],r['id']):r for r in daily if r['tag']==tag}
+    sums=defaultdict(int); membership=defaultdict(dict)
+    for r in hourly:
+        if r['tag']==tag:
+            sums[r['date'],r['id']]+=r['tdc']; membership[r['version']][r['id']]=r['pseudo']
+    versions=[r for r in hours if r['tag']==tag]
+    coverage={r['date']:r for r in alliance if r['tag']==tag}
+    out=[]; summary=[]
+    start=anchor
+    while start<=today:
+        end=start+timedelta(days=2); ds=[(start-timedelta(days=k)).isoformat() for k in (3,2,1)]
+        eligible=[r for r in versions if r['date']<=min(end,today).isoformat()]
+        last=max(eligible,key=lambda r:r['version'],default=None)
+        roster=membership[last['version']] if last else {}
+        forecasts=[]; exact={}
+        for ident,pseudo in roster.items():
+            if tag==RESOURCE_TAG and pseudo.casefold().strip() in RESOURCE_REMOVED: continue
+            obs=[lookup[d,ident] for d in ds if (d,ident) in lookup]
+            vals=[Fraction(sums[r['date'],ident],r['n']) for r in obs]
+            val=sum(vals,Fraction())/len(vals) if vals else None
+            exact[ident]=val
+            forecasts.append(dict(id=ident,pseudo=pseudo,mean=float(val) if val is not None else None,days_used=len(vals),n=sum(r['n'] for r in obs),expected=sum(expected(d) for d in ds)))
+        forecasts.sort(key=lambda r:(exact[r['id']] is None,-(exact[r['id']] or 0),r['id']))
+        active=resource_members(tag,start.isoformat(),forecasts,set(exact))
+        count=len(active); valid=count>0 and all(v is not None for v in exact.values())
+        full=all(coverage.get(d,{}).get('n')==expected(d) for d in ds) and all(r['n']==r['expected'] for r in forecasts)
+        current_roster=bool(last and last['date']>=start.isoformat())
+        state='Prévision calculée' if valid else 'Prévision non calculable : historique individuel absent ou aucun participant'
+        if valid and not full: state+=' · Provisoire (historique incomplet)'
+        if not current_roster: state+=' · Effectif du dernier export antérieur au cycle'
+        if count!=RESOURCE_PARTICIPANTS: state+=f' · {count}/{RESOURCE_PARTICIPANTS} participants'
+        prod={i:round(v*RESOURCE_FACTOR) if v is not None else None for i,v in exact.items()}
+        total=sum(v for v in prod.values() if v is not None) if all(v is not None for v in prod.values()) else None
+        pool=sum(prod[i] for i in active) if valid else None
+        base_fields=dict(tag=tag,date=start.isoformat(),end=end.isoformat(),source_start=ds[0],source_end=ds[-1],roster_version=last['version'] if last else None)
+        for mode,base in [('total',total),('equilibre',pool)]:
+            ref=round(Fraction(base,count)) if valid else None; give=receive=0
+            for r in forecasts:
+                i=r['id']; inc=i in active; delta=prod[i]-ref if valid and inc else None
+                g=max(delta,0) if delta is not None else 0 if not inc else None
+                rec=max(-delta,0) if delta is not None else 0 if not inc else None
+                give+=g or 0; receive+=rec or 0
+                action='Exempté' if not inc else 'Non calculé' if delta is None else 'À donner' if delta>0 else 'À recevoir' if delta<0 else 'Aucun transfert'
+                out.append(dict(base_fields,mode=mode,**r,participant=inc,action=action,state=state,res_production=prod[i],res_reference=ref if inc else None,res_delta=delta,res_give=g,res_receive=rec,res_give3=3*g if g is not None else None,res_receive3=3*rec if rec is not None else None))
+            summary.append(dict(base_fields,mode=mode,members=len(forecasts),participants=count,valid=valid,complete=full,state=state,res_total=total,res_reference=ref,res_give3=3*give if valid else None,res_receive3=3*receive if valid else None,res_deficit3=3*(receive-give) if valid else None))
+        start+=timedelta(days=3)
+    return out,summary
 
 def aggregate(rows, tags, status):
     snapshots=sorted((r for r in rows.values() if r['tag'] in tags),key=lambda r:(r['version'],r['tag']))
@@ -186,10 +242,11 @@ def aggregate(rows, tags, status):
         k=(r['tag'],r['id']); old=prev.get(k)
         r['hour_delta']=r['tdc']-old['tdc'] if old and datetime.strptime(r['version'][:10],'%Y%m%d%H')-datetime.strptime(old['version'][:10],'%Y%m%d%H')==timedelta(hours=1) else None
         prev[k]=r
-    resources,resource_summary=resource_tables(daily,hourly,alliance,status)
+    resources,resource_summary=resource_tables(daily,hourly,hours,alliance,status)
+    convoys,convoy_summary=convoy_tables(daily,hourly,hours,alliance,status)
     return dict(tags=tags,status=status,daily=daily,alliance=alliance,hourly=hourly,hours=hours,raw=raw,audit=audit,
-                resources=resources,resource_summary=resource_summary,
-                resource_rules=dict(factor=RESOURCE_FACTOR,participants=RESOURCE_PARTICIPANTS,excluded=RESOURCE_EXEMPT,tag=RESOURCE_TAG))
+                resources=resources,resource_summary=resource_summary,convoys=convoys,convoy_summary=convoy_summary,
+                resource_rules=dict(factor=RESOURCE_FACTOR,participants=RESOURCE_PARTICIPANTS,excluded_before_change=RESOURCE_EXEMPT,tag=RESOURCE_TAG,effective_date=RESOURCE_CHANGE.isoformat(),convoy_anchor=CONVOY_ANCHOR.isoformat(),promoted=sorted(RESOURCE_PROMOTED),removed=sorted(RESOURCE_REMOVED)))
 
 FIELDS={
  'raw':'tag date version local utc id pseudo tdc selected',
@@ -199,8 +256,10 @@ FIELDS={
  'alliance':'tag date n expected coverage members_mean mean min max first last delta sd cv',
  'audit':'tag date version local utc selected n_members total collected_utc last_modified sha256 source',
  'resources':'tag date mode rank id pseudo mean n expected coverage participant state action res_production res_reference res_delta res_give res_receive',
- 'resource_summary':'tag date mode members participants excluded divisor factor n expected coverage complete valid state res_total res_participants res_excluded res_pool res_reference res_give res_receive res_deficit'}
-NAMES={'raw':'mesures_brutes','hourly':'mesures_horaires','hours':'alliance_horaire','daily':'moyennes_journalieres','alliance':'alliance_journaliere','audit':'journal_exports','resources':'redistribution_journaliere','resource_summary':'bilan_ressources_journalier'}
+ 'resource_summary':'tag date mode members present participants excluded departed divisor factor n expected coverage complete valid state res_total res_participants res_excluded res_pool res_reference res_give res_receive res_deficit',
+ 'convoys':'tag date end source_start source_end roster_version mode id pseudo mean days_used n expected participant action state res_production res_reference res_delta res_give res_receive res_give3 res_receive3',
+ 'convoy_summary':'tag date end source_start source_end roster_version mode members participants valid complete state res_total res_reference res_give3 res_receive3 res_deficit3'}
+NAMES={'raw':'mesures_brutes','hourly':'mesures_horaires','hours':'alliance_horaire','daily':'moyennes_journalieres','alliance':'alliance_journaliere','audit':'journal_exports','resources':'redistribution_journaliere','resource_summary':'bilan_ressources_journalier','convoys':'convois_3_jours','convoy_summary':'bilan_convois_3_jours'}
 
 def safe_text(v):
     # Protection des tableurs contre l'interprétation d'un pseudo comme formule.
@@ -254,7 +313,7 @@ def build(data,out,standalone=False):
     # Les mesures brutes complètes sont téléchargeables ; la vue interactive utilise les heures retenues.
     payload={k:v for k,v in data.items() if k!='raw'}
     # Chaînes décimales dans le navigateur, pour éviter la limite IEEE-754 des entiers JS.
-    for k in ('resources','resource_summary'):
+    for k in ('resources','resource_summary','convoys','convoy_summary'):
         payload[k]=[{c:str(v) if c.startswith('res_') and v is not None else v for c,v in r.items()} for r in data[k]]
     js='window.OBS='+json.dumps(payload,ensure_ascii=False,separators=(',',':'),allow_nan=False).replace('<','\\u003c')+';'
     template=(ROOT/'dashboard.html').read_text(encoding='utf-8')
