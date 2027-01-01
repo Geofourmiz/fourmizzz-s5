@@ -1,8 +1,8 @@
 {
-  "attempt_utc": "2027-01-01T16:04:43+00:00",
-  "listed_utc": "2027-01-01T16:04:43+00:00",
-  "latest_available_version": "202701011505",
-  "imported": 0,
+  "attempt_utc": "2027-01-01T17:02:13+00:00",
+  "listed_utc": "2027-01-01T17:02:12+00:00",
+  "latest_available_version": "202701011604",
+  "imported": 1,
   "errors": [],
   "pending": 0,
   "demo": false
